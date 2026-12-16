@@ -21,7 +21,7 @@ Desenvolvido para a disciplina de **Sistemas Distribuídos** (Projeto B — Seç
 1. **Concorrência (*thread-safety*):** garantia estrita de que lances simultâneos — inclusive de valores idênticos — nunca sejam aceitos ao mesmo tempo nem corrompam o estado do item.
 2. **Tratamento de exceções remotas:** propagação semântica de falhas de negócio pela rede via códigos padronizados de status gRPC.
 
-> **Autor:** Gabriel Nunes  
+> **Autor:** Gabriel Nunes  e Júlia Baptista
 > **Instituição:** Instituto Federal Fluminense (IFF) — Campus Campos Centro  
 > **Disciplina:** Sistemas Distribuídos (Profa. M. Sc. Maria Alciléia Alves Rocha)
 
