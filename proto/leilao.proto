@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package leilao;
+
+option go_package = "leilao/pb";
+
+// Serviço remoto que gerencia o estado do leilão.
+service Leilao {
+  // Registra um novo produto (nome, descrição e preço mínimo).
+  rpc CadastrarItem(CadastrarItemRequest) returns (CadastrarItemResponse);
+  // Lista os itens com o lance atual mais alto (e o arrematante, se encerrado).
+  rpc ListarItens(ListarItensRequest) returns (ListarItensResponse);
+  // Registra um lance. O IP do cliente é obtido pelo servidor a partir da conexão.
+  rpc RegistrarLance(RegistrarLanceRequest) returns (RegistrarLanceResponse);
+  // Devolve o resultado final (arrematante de cada item). Só após o encerramento.
+  rpc ObterResultado(ObterResultadoRequest) returns (ObterResultadoResponse);
+}
+
+message Item {
+  int32 id = 1;
+  string nome = 2;
+  string descricao = 3;
+  double preco_minimo = 4;
+  double lance_atual = 5;   // 0 enquanto não houver lances
+  string lider = 6;         // nome do cliente com o maior lance
+  string lider_ip = 7;      // IP do cliente com o maior lance
+  bool encerrado = 8;
+}
+
+message CadastrarItemRequest {
+  string nome = 1;
+  string descricao = 2;
+  double preco_minimo = 3;
+}
+message CadastrarItemResponse { int32 item_id = 1; }
+
+message ListarItensRequest {}
+message ListarItensResponse {
+  repeated Item itens = 1;
+  bool leilao_encerrado = 2;
+  int32 segundos_restantes = 3;
+}
+
+message RegistrarLanceRequest {
+  string cliente_nome = 1;
+  int32 item_id = 2;
+  double valor = 3;
+}
+message RegistrarLanceResponse {
+  double lance_atual = 1;
+  string mensagem = 2;
+}
+
+message ObterResultadoRequest {}
+message ObterResultadoResponse { repeated Item itens = 1; }
