@@ -1,55 +1,85 @@
+// Define o uso da versão 3 do Protocol Buffers (proto3), que simplifica a
+// declaração de mensagens e gera serialização binária compacta.
 syntax = "proto3";
 
+// Namespace lógico do contrato de leilão.
 package leilao;
 
+// Indica ao compilador protoc onde gerar os arquivos Go (pasta pb/).
 option go_package = "leilao/pb";
 
-// Serviço remoto que gerencia o estado do leilão.
+// Serviço remoto que concentra e protege todo o estado do leilão no servidor.
+// Cada método RPC abaixo gera automaticamente a interface do servidor e o
+// cliente tipado (stub) em Go.
 service Leilao {
-  // Registra um novo produto (nome, descrição e preço mínimo).
+  // Cadastra um novo produto (nome, descrição e preço mínimo).
+  // O primeiro item cadastrado dispara o cronômetro de 5 minutos da rodada.
   rpc CadastrarItem(CadastrarItemRequest) returns (CadastrarItemResponse);
-  // Lista os itens com o lance atual mais alto (e o arrematante, se encerrado).
+
+  // Lista todos os itens com o maior lance atual, tempo restante e arrematante.
   rpc ListarItens(ListarItensRequest) returns (ListarItensResponse);
-  // Registra um lance. O IP do cliente é obtido pelo servidor a partir da conexão.
+
+  // Valida e registra um novo lance de forma atômica por item.
+  // O IP do cliente não é enviado aqui: o servidor o extrai da conexão TCP.
   rpc RegistrarLance(RegistrarLanceRequest) returns (RegistrarLanceResponse);
-  // Devolve o resultado final (arrematante de cada item). Só após o encerramento.
+
+  // Devolve o resultado final com os arrematantes (só permitido após o fim).
   rpc ObterResultado(ObterResultadoRequest) returns (ObterResultadoResponse);
 }
 
+// Representa um produto em leilão. Os números (1..8) identificam cada campo
+// na codificação binária do Protocol Buffers.
 message Item {
-  int32 id = 1;
-  string nome = 2;
-  string descricao = 3;
-  double preco_minimo = 4;
-  double lance_atual = 5;   // 0 enquanto não houver lances
-  string lider = 6;         // nome do cliente com o maior lance
-  string lider_ip = 7;      // IP do cliente com o maior lance
-  bool encerrado = 8;
+  int32 id = 1;            // identificador único sequencial do item
+  string nome = 2;         // nome do produto
+  string descricao = 3;    // descrição breve do produto
+  double preco_minimo = 4; // valor mínimo aceito para o primeiro lance
+  double lance_atual = 5;  // maior lance aceito até o momento (0 se sem lances)
+  string lider = 6;        // nome do comprador com o maior lance
+  string lider_ip = 7;     // IP real do comprador capturado pelo servidor
+  bool encerrado = 8;      // indica se a rodada deste item já foi encerrada
 }
 
+// Dados enviados pelo cliente ao cadastrar um novo produto.
 message CadastrarItemRequest {
   string nome = 1;
   string descricao = 2;
   double preco_minimo = 3;
 }
-message CadastrarItemResponse { int32 item_id = 1; }
 
-message ListarItensRequest {}
-message ListarItensResponse {
-  repeated Item itens = 1;
-  bool leilao_encerrado = 2;
-  int32 segundos_restantes = 3;
+// Resposta do cadastro contendo o ID atribuído ao produto.
+message CadastrarItemResponse {
+  int32 item_id = 1;
 }
 
+// Requisição vazia para listar os produtos em andamento.
+message ListarItensRequest {}
+
+// Resposta da listagem com os itens, estado global e contagem regressiva.
+message ListarItensResponse {
+  repeated Item itens = 1;       // lista de todos os itens cadastrados
+  bool leilao_encerrado = 2;     // verdadeiro quando o prazo expirou
+  int32 segundos_restantes = 3;  // tempo restante calculado no relógio do servidor
+}
+
+// Dados enviados pelo cliente ao dar um lance.
+// Não inclui campo de IP para impedir que um cliente falsifique sua origem.
 message RegistrarLanceRequest {
   string cliente_nome = 1;
   int32 item_id = 2;
   double valor = 3;
 }
+
+// Confirmação devolvida ao cliente quando o lance é aceito.
 message RegistrarLanceResponse {
   double lance_atual = 1;
   string mensagem = 2;
 }
 
+// Requisição vazia para consultar o resultado final após o encerramento.
 message ObterResultadoRequest {}
-message ObterResultadoResponse { repeated Item itens = 1; }
+
+// Lista final contendo o arrematante (nome, IP e valor) de cada item.
+message ObterResultadoResponse {
+  repeated Item itens = 1;
+}

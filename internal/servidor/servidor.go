@@ -1,4 +1,6 @@
-// Package servidor implementa o objeto remoto que gerencia o leilão.
+// Package servidor implementa o objeto remoto que gerencia o estado do leilão,
+// garantindo concorrência segura (thread-safety), temporização centralizada e
+// tratamento de exceções remotas via códigos de status gRPC.
 package servidor
 
 import (
@@ -17,10 +19,11 @@ import (
 	"leilao/pb"
 )
 
-// item guarda o estado de um produto. Cada item possui o seu próprio mutex,
-// de modo que lances em itens diferentes não se bloqueiam mutuamente.
+// item guarda o estado de um único produto em memória.
+// Cada item possui seu próprio sync.Mutex (trava individual), evitando que uma
+// disputa intensa por um produto bloqueie lances em outros produtos.
 type item struct {
-	mu          sync.Mutex
+	mu          sync.Mutex // trava exclusiva para leitura/escrita deste item
 	id          int32
 	nome        string
 	descricao   string
@@ -31,7 +34,8 @@ type item struct {
 	encerrado   bool
 }
 
-// snapshot copia o estado do item sob lock (leitura consistente).
+// snapshot tira uma "fotografia" consistente do item sob trava.
+// O defer garante que a trava seja sempre liberada ao sair da função.
 func (it *item) snapshot() *pb.Item {
 	it.mu.Lock()
 	defer it.mu.Unlock()
@@ -47,22 +51,25 @@ func (it *item) snapshot() *pb.Item {
 	}
 }
 
-// Servidor implementa pb.LeilaoServer.
+// Servidor implementa a interface pb.LeilaoServer gerada pelo protoc.
+// Usa uma trava geral de leitura/escrita (sync.RWMutex) para o catálogo global:
+// vários clientes podem listar ao mesmo tempo (RLock), mas cadastros e
+// encerramento adquirem escrita exclusiva (Lock).
 type Servidor struct {
 	pb.UnimplementedLeilaoServer
 
-	mu        sync.RWMutex // protege itens, proximoID, iniciado, fim e encerrado
-	itens     []*item
-	porID     map[int32]*item
-	proximoID int32
-	duracao   time.Duration
-	iniciado  bool
-	fim       time.Time
-	encerrado bool
+	mu        sync.RWMutex    // trava geral: protege catálogo, IDs e estado da rodada
+	itens     []*item         // lista ordenada dos itens cadastrados
+	porID     map[int32]*item // índice O(1) para localizar um item rapidamente pelo ID
+	proximoID int32           // gerador sequencial de IDs (1, 2, 3...)
+	duracao   time.Duration   // duração da rodada (5 minutos por padrão)
+	iniciado  bool            // indica se o cronômetro já foi disparado
+	fim       time.Time       // instante exato de encerramento no relógio do servidor
+	encerrado bool            // indica se a rodada já foi finalizada
 }
 
-// Novo cria um servidor de leilão cuja rodada dura 'duracao' (5 min no enunciado).
-// O cronômetro começa a contar no cadastro do primeiro item.
+// Novo instancia um servidor pronto para receber cadastros.
+// O cronômetro da rodada começa a contar apenas quando o 1º item é cadastrado.
 func Novo(duracao time.Duration) *Servidor {
 	return &Servidor{
 		porID:     make(map[int32]*item),
@@ -71,10 +78,12 @@ func Novo(duracao time.Duration) *Servidor {
 	}
 }
 
-// ipDoCliente extrai o IP remoto da conexão gRPC.
+// ipDoCliente extrai o endereço IP real diretamente da conexão TCP do gRPC.
+// Isso impede que um cliente informe um IP falso na requisição.
 func ipDoCliente(ctx context.Context) string {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p.Addr == nil {
+		// Chamadas diretas em testes unitários sem rede não possuem peer TCP.
 		return "desconhecido"
 	}
 	host, _, err := net.SplitHostPort(p.Addr.String())
@@ -84,21 +93,24 @@ func ipDoCliente(ctx context.Context) string {
 	return host
 }
 
-// CadastrarItem registra um novo produto.
+// CadastrarItem valida e registra um novo produto no catálogo do leilão.
 func (s *Servidor) CadastrarItem(ctx context.Context, req *pb.CadastrarItemRequest) (*pb.CadastrarItemResponse, error) {
+	// Validações de entrada feitas antes de adquirir qualquer trava.
 	if req.GetNome() == "" {
 		return nil, status.Error(codes.InvalidArgument, "o nome do item é obrigatório")
 	}
 	if math.IsNaN(req.GetPrecoMinimo()) || math.IsInf(req.GetPrecoMinimo(), 0) || req.GetPrecoMinimo() <= 0 {
-		return nil, status.Error(codes.InvalidArgument, "o preço mínimo deve ser um número finito maior que zero")
+		return nil, status.Error(codes.InvalidArgument, "o preço mínimo deve ser um número finito e maior que zero")
 	}
 
+	// Trava exclusiva no servidor para modificar catálogo e estado da rodada.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.encerrado {
 		return nil, status.Error(codes.FailedPrecondition, "o leilão já foi encerrado; não é possível cadastrar itens")
 	}
+	// Primeiro cadastro inicia o cronômetro centralizado de 5 minutos.
 	if !s.iniciado {
 		s.iniciado = true
 		s.fim = time.Now().Add(s.duracao)
@@ -120,10 +132,11 @@ func (s *Servidor) CadastrarItem(ctx context.Context, req *pb.CadastrarItemReque
 	return &pb.CadastrarItemResponse{ItemId: it.id}, nil
 }
 
-// ListarItens devolve o estado atual de todos os itens.
+// ListarItens devolve todos os produtos com maior lance atual e tempo restante.
 func (s *Servidor) ListarItens(ctx context.Context, _ *pb.ListarItensRequest) (*pb.ListarItensResponse, error) {
+	// RLock permite múltiplas listagens simultâneas sem bloquear outros leitores.
 	s.mu.RLock()
-	itens := append([]*item(nil), s.itens...)
+	itens := append([]*item(nil), s.itens...) // cópia rasa para liberar s.mu logo
 	encerrado := s.encerrado
 	restante := 0
 	if s.iniciado && !encerrado {
@@ -137,6 +150,7 @@ func (s *Servidor) ListarItens(ctx context.Context, _ *pb.ListarItensRequest) (*
 		LeilaoEncerrado:   encerrado,
 		SegundosRestantes: int32(restante),
 	}
+	// Coleta o snapshot consistente de cada item individualmente.
 	for _, it := range itens {
 		resp.Itens = append(resp.Itens, it.snapshot())
 	}
@@ -144,7 +158,9 @@ func (s *Servidor) ListarItens(ctx context.Context, _ *pb.ListarItensRequest) (*
 }
 
 // RegistrarLance valida e registra um lance de forma atômica por item.
+// Resolve os 2 desafios técnicos: concorrência (Mutex por item) e exceções gRPC.
 func (s *Servidor) RegistrarLance(ctx context.Context, req *pb.RegistrarLanceRequest) (*pb.RegistrarLanceResponse, error) {
+	// 1. Validação básica dos parâmetros recebidos.
 	if req.GetClienteNome() == "" {
 		return nil, status.Error(codes.InvalidArgument, "o nome do cliente é obrigatório")
 	}
@@ -152,6 +168,7 @@ func (s *Servidor) RegistrarLance(ctx context.Context, req *pb.RegistrarLanceReq
 		return nil, status.Error(codes.InvalidArgument, "o valor do lance deve ser um número finito e positivo")
 	}
 
+	// 2. Localiza o item sob leitura compartilhada e libera a trava geral logo.
 	s.mu.RLock()
 	it, ok := s.porID[req.GetItemId()]
 	s.mu.RUnlock()
@@ -159,9 +176,12 @@ func (s *Servidor) RegistrarLance(ctx context.Context, req *pb.RegistrarLanceReq
 		return nil, status.Errorf(codes.NotFound, "item #%d não existe", req.GetItemId())
 	}
 
+	// 3. Captura o IP real do comprador a partir da conexão TCP.
 	ip := ipDoCliente(ctx)
 
-	// ---- seção crítica: verificação + atualização são indivisíveis ----
+	// 4. Seção crítica do item: verificar e atualizar acontecem de forma
+	// indivisível. Se dois clientes enviarem o mesmo valor ao mesmo tempo, o
+	// primeiro atualiza e o segundo já encontra lanceAtual atualizado (Aborted).
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
@@ -177,6 +197,7 @@ func (s *Servidor) RegistrarLance(ctx context.Context, req *pb.RegistrarLanceReq
 			"lance de R$ %.2f não supera o lance atual de R$ %.2f", req.GetValor(), it.lanceAtual)
 	}
 
+	// Lance válido: atualiza o líder e o valor atual do produto.
 	it.lanceAtual = req.GetValor()
 	it.lider = req.GetClienteNome()
 	it.liderIP = ip
@@ -188,7 +209,8 @@ func (s *Servidor) RegistrarLance(ctx context.Context, req *pb.RegistrarLanceReq
 	}, nil
 }
 
-// Encerrar fecha a rodada e declara os vencedores. É idempotente.
+// Encerrar finaliza a rodada e declara os vencedores no log do servidor.
+// É idempotente: chamadas repetidas após o encerramento não causam efeito.
 func (s *Servidor) Encerrar() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,8 +219,9 @@ func (s *Servidor) Encerrar() {
 	}
 	s.encerrado = true
 
-	// Mantém s.mu durante o loop seguindo a ordem canônica servidor -> item,
-	// eliminando a micro-janela entre encerramento global e por item.
+	// Mantém s.mu travado enquanto fecha cada item seguindo a ordem fixa
+	// servidor -> item (zero risco de deadlock) e elimina qualquer janela
+	// entre o encerramento global e o encerramento individual dos produtos.
 	for _, it := range s.itens {
 		it.mu.Lock()
 		it.encerrado = true
@@ -212,7 +235,8 @@ func (s *Servidor) Encerrar() {
 	log.Println("leilão encerrado")
 }
 
-// ObterResultado devolve os arrematantes; só é válido após o encerramento.
+// ObterResultado devolve os arrematantes de cada item após o fim da rodada.
+// Se o leilão ainda estiver aberto, retorna FailedPrecondition.
 func (s *Servidor) ObterResultado(ctx context.Context, _ *pb.ObterResultadoRequest) (*pb.ObterResultadoResponse, error) {
 	l, _ := s.ListarItens(ctx, &pb.ListarItensRequest{})
 	if !l.LeilaoEncerrado {
